@@ -718,7 +718,8 @@ function generate(){
   var body={text:text,backend:$('backend').value,format:$('fmt').value,prosody:{speed:parseFloat($('speed').value),pitch:1.0,volume:parseFloat($('vol').value)}};
   if(selVoice) body.voice_id=selVoice.id;
   var t0=Date.now();
-  api('/api/web/tts',{method:'POST',headers:{'Content-Type':'application/json','X-Account':acc},body:JSON.stringify(body)}).then(function(res){
+  // 账号名可能含中文:HTTP 头值只能是 ISO-8859-1,所以用 ?account= 查询参数传递(fetch 自动编码),不能用 X-Account 头
+  api('/api/web/tts?account='+encodeURIComponent(acc),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}).then(function(res){
     if(!res.ok) return res.text().then(function(t){var d;try{d=JSON.parse(t)}catch(e){}throw new Error((d&&(d.detail||d.message))||('HTTP '+res.status+' '+t.slice(0,200)))});
     var taskId=res.headers.get('X-Task-Id')||'', cached=res.headers.get('X-Cache')==='HIT';
     return res.blob().then(function(blob){
