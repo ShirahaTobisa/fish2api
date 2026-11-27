@@ -31,6 +31,10 @@ import (
 
 const upstream = "https://api.fish.audio"
 
+// browserUA:上游 Cloudflare 会对无浏览器 UA 的 /task 等请求返回 403 挑战页
+// (2026-11 起生效;Go 默认的 Go-http-client/2.0 会被拦),所有上游请求统一带浏览器 UA。
+const browserUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.7103.113 Safari/537.36"
+
 var (
 	store   = NewAccountStore()
 	pushURL = strings.TrimRight(os.Getenv("PUSH_URL"), "/") // 本地登录拿到的 token 推送到这台服务器
@@ -172,6 +176,9 @@ func upRequest(ctx context.Context, method, path string, headers map[string]stri
 	}
 	for k, v := range headers {
 		req.Header.Set(k, v)
+	}
+	if req.Header.Get("User-Agent") == "" {
+		req.Header.Set("User-Agent", browserUA)
 	}
 	return http.DefaultClient.Do(req)
 }
