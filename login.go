@@ -71,10 +71,21 @@ func newBrowser(profile string, headless bool) (*rod.Browser, func(), error) {
 	// Leakless(false):rod 的 leakless.exe 辅助进程常被 Windows Defender 误报拦截,
 	// 关闭后副作用仅是主进程异常退出时浏览器进程可能残留。
 	l := launcher.New().Leakless(false).UserDataDir(profile).
-		Headless(headless).
 		Delete("enable-automation"). // 会让 navigator.webdriver=true 并显示"受自动测试软件控制"
 		Delete("disable-sync").      // 允许在这个窗口里登录 Google 账号
-		Set("disable-blink-features", "AutomationControlled")
+		Set("disable-blink-features", "AutomationControlled").
+		Set("disable-ipv6"). // 避免宿主机/容器半残 IPv6 导致访问 recaptcha.net/gstatic 先卡十几秒超时
+		Set("disable-background-networking").
+		Set("disable-renderer-backgrounding").
+		Set("disable-background-timer-throttling").
+		Set("window-size", "1920,1080").
+		Set("lang", "en-US")
+	if headless {
+		// 用 Chrome 新一代 --headless=new 替代旧版 --ozone-platform=headless,大幅降低无头指纹特征
+		l = l.Headless(false).Set("headless", "new").Set("disable-gpu")
+	} else {
+		l = l.Headless(false)
+	}
 	if browserBin != "" {
 		l = l.Bin(browserBin)
 	} else if downloadBrowser() {
@@ -85,10 +96,7 @@ func newBrowser(profile string, headless bool) (*rod.Browser, func(), error) {
 				"精简环境可设 RECAPTCHA_ALLOW_DOWNLOAD=1 允许 rod 自动下载无头内核(仅够人机验证收割用)")
 	}
 	if runningAsRoot() { // Docker 容器里通常以 root 运行
-		l = l.Set("no-sandbox").Set("disable-dev-shm-usage")
-	}
-	if headless { // 容器里没有 GPU,Vulkan/EGL 初始化失败会让 viz 进程反复重启
-		l = l.Set("disable-gpu")
+		l = l.Set("no-sandbox").Set("disable-dev-shm-usage").Set("disable-gpu")
 	}
 	u, err := l.Launch()
 	if err != nil {

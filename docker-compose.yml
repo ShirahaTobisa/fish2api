@@ -4,6 +4,7 @@ services:
     build: .
     image: fish2api:latest
     container_name: fish2api
+    init: true
     restart: unless-stopped
     shm_size: "256mb"         # chromium 无头渲染用的共享内存,默认 64MB 偏小
     ports:

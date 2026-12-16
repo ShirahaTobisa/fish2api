@@ -19,6 +19,7 @@ import (
 	"io"
 	"log"
 	"maps"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -39,7 +40,45 @@ var (
 	store   = NewAccountStore()
 	pushURL = strings.TrimRight(os.Getenv("PUSH_URL"), "/") // 本地登录拿到的 token 推送到这台服务器
 	pushKey = os.Getenv("PUSH_KEY")                         // 那台服务器的 ACCESS_KEY
+
+	// upClient 定制上游 HTTP 连接池:优先 IPv4 拨号(彻底规避半残 IPv6 导致的 1~15s 建连卡顿),
+	// 并保持高复用 HTTP/2 长连接池,省去每次合成时的跨洋 TLS 握手开销。
+	upClient = newUpstreamHTTPClient()
 )
+
+func newUpstreamHTTPClient() *http.Client {
+	dialer := &net.Dialer{
+		Timeout:   6 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	tr := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if c, err := dialer.DialContext(ctx, "tcp4", addr); err == nil {
+				return c, nil
+			}
+			return dialer.DialContext(ctx, network, addr)
+		},
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          64,
+		MaxIdleConnsPerHost:   32,
+		IdleConnTimeout:       120 * time.Second,
+		TLSHandshakeTimeout:   8 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+	return &http.Client{Transport: tr}
+}
+
+func warmupUpstreamConn() {
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		if resp, err := upRequest(ctx, "GET", "/pricing/plans", nil, nil); err == nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			resp.Body.Close()
+		}
+	}()
+}
 
 // accountCooldown 账号上游 429/5xx 后冷却多久。面板「设置」里能改、保存即生效(见 admin.go),所以现读。
 func accountCooldown() time.Duration {
@@ -153,7 +192,7 @@ func pushOnce(name string, body []byte) error {
 	if pushKey != "" {
 		req.Header.Set("Authorization", "Bearer "+pushKey)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := upClient.Do(req)
 	if err != nil {
 		return err
 	}
@@ -178,9 +217,9 @@ func upRequest(ctx context.Context, method, path string, headers map[string]stri
 		req.Header.Set(k, v)
 	}
 	if req.Header.Get("User-Agent") == "" {
-		req.Header.Set("User-Agent", browserUA)
+		req.Header.Set("User-Agent", currentBrowserUA())
 	}
-	return http.DefaultClient.Do(req)
+	return upClient.Do(req)
 }
 
 // proxyJSON 把上游 GET 的 JSON 响应(含错误)原样转给调用方。
@@ -381,11 +420,13 @@ func handleHealth(w http.ResponseWriter, r *http.Request) {
 
 func handleModels(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"models": []map[string]string{
+		{"id": "s3-pro", "name": "Fish Audio S3 Pro", "note": "最新一代旗舰模型"},
 		{"id": "drama-3", "name": "Fish Audio Drama 3", "note": "网页默认,擅长表演/多说话人"},
-		{"id": "s2.1-pro", "name": "S2.1 Pro", "note": "官方默认旗舰"},
+		{"id": "s2.1-pro", "name": "S2.1 Pro", "note": "稳定主力模型"},
 		{"id": "s2-pro", "name": "S2 Pro", "note": "支持多说话人 model_id 数组"},
+		{"id": "s3-pro-free", "name": "S3 Pro Free", "note": "免费档(配了 FISH_API_KEY 时免 reCAPTCHA 零积分极速直通)"},
 		{"id": "s2.1-pro-free", "name": "S2.1 Pro Free", "note": "免费档(仅 API 模式)"},
-		{"id": "s1", "name": "S1", "note": "旧模型"},
+		{"id": "s1", "name": "S1", "note": "旧模型(2026-12-31 起上游自动转 s3-pro)"},
 	}})
 }
 
@@ -492,6 +533,9 @@ type webTTSRequest struct {
 // recaptcha 非空时带上(2026-10 起上游强制要求,见 recaptcha.go)。
 func buildTaskBody(in *webTTSRequest, recaptcha string) []byte {
 	params := map[string]any{"text": in.Text, "format": in.Format, "prosody": in.Prosody}
+	if in.Backend != "" {
+		params["backend"] = in.Backend
+	}
 	if in.VoiceID != nil {
 		params["model_id"] = in.VoiceID
 	}
@@ -510,6 +554,7 @@ func buildTaskBody(in *webTTSRequest, recaptcha string) []byte {
 	}
 	top := map[string]any{
 		"type": "tts", "stream": true, "model": model, "backend": in.Backend,
+		"format": in.Format, "prosody": in.Prosody,
 		"group_id": in.GroupID, "parameters": params,
 	}
 	if recaptcha != "" {
@@ -537,13 +582,15 @@ func handleWebTTS(w http.ResponseWriter, r *http.Request) {
 	serveWebTTS(w, r, &in)
 }
 
-// postTask 发起一次 /task:自动带上 reCAPTCHA token(recaptchaToken 内部有缓存)。
-func postTask(ctx context.Context, cred *WebCred, in *webTTSRequest) (*http.Response, error) {
-	token, err := recaptchaToken(false)
+// postTask 发起一次 /task:从一次性热备池取鲜活凭证,或按 force/resetPage 同步生成新凭证。
+func postTask(ctx context.Context, cred *WebCred, in *webTTSRequest, force, resetPage bool) (*http.Response, error) {
+	token, err := getRecaptchaToken(force, resetPage)
 	if err != nil {
 		return nil, err
 	}
-	return upRequest(ctx, "POST", "/task", webHeaders(cred), buildTaskBody(in, token))
+	hdrs := webHeaders(cred)
+	applyWebSessionHeaders(hdrs)
+	return upRequest(ctx, "POST", "/task", hdrs, buildTaskBody(in, token))
 }
 
 // isRecaptchaRejection 上游 400 且在说 reCAPTCHA 的事(缓存的 token 刚好过期/被风控)。
@@ -560,12 +607,13 @@ func isRecaptchaRejection(resp *http.Response) bool {
 	return false
 }
 
-// serveWebTTS 选账号、发 /task、401 时重登重试、把音频流回去;/api/web/tts 和 OpenAI 兼容接口共用。
+// serveWebTTS 选账号、发 /task、reCAPTCHA 拒签两级自愈、单账号异常无感切换下一账号、把音频流回去。
 func serveWebTTS(w http.ResponseWriter, r *http.Request, in *webTTSRequest) {
 	if in.Text == "" {
 		fail(w, 400, "text 不能为空")
 		return
 	}
+	noteTTSActivity()
 	// 结果缓存:同参数命中就直接回放,不打上游、不扣额度、也不取验证分数(没指定声音的不缓存,因默认声音随账号而变)
 	canCache := hasVoice(in.VoiceID)
 	var key string
@@ -579,57 +627,96 @@ func serveWebTTS(w http.ResponseWriter, r *http.Request, in *webTTSRequest) {
 			return
 		}
 	}
-	cred, err := resolveCred(r, true)
-	if err != nil {
-		fail(w, 401, err.Error())
-		return
+
+	pinnedAccount := cmp.Or(r.Header.Get("X-Account"), r.URL.Query().Get("account")) != "" || r.Header.Get("X-Fish-Web-Token") != ""
+	_, usableCount := store.Stats()
+	maxAcctAttempts := 1
+	if !pinnedAccount && usableCount > 1 {
+		maxAcctAttempts = min(usableCount, 4)
 	}
+
 	ctx, cancel := context.WithTimeout(r.Context(), 300*time.Second)
 	defer cancel()
 
-	resp, err := postTask(ctx, cred, in)
-	if err != nil {
-		fail(w, 502, "请求失败: "+err.Error())
-		return
-	}
-	if isRecaptchaRejection(resp) { // 缓存的 token 刚好被上游判过期:强制换新重试一次
-		logf("reCAPTCHA token 被上游拒绝,强制换新重试")
-		if _, terr := recaptchaToken(true); terr != nil {
-			fail(w, 502, "重新获取人机验证失败: "+terr.Error())
+	var resp *http.Response
+	var cred *WebCred
+	var err error
+
+	for attempt := 0; attempt < maxAcctAttempts; attempt++ {
+		cred, err = resolveCred(r, true)
+		if err != nil {
+			fail(w, 401, err.Error())
 			return
 		}
-		resp, err = postTask(ctx, cred, in)
+
+		resp, err = postTask(ctx, cred, in, false, false)
 		if err != nil {
 			fail(w, 502, "请求失败: "+err.Error())
 			return
 		}
-	}
-	if err == nil && resp.StatusCode == 401 && cred.Account != nil {
-		// 账号库里的 token 被上游拒了:重登一次再试;重登不成就丢掉这个 token,轮询不再选它
-		resp.Body.Close()
-		name := cred.Account.Name
-		logf("账号 %s 的 token 已失效,尝试自动重登", name)
-		if cred.Token, err = store.Login(name, false); err != nil {
-			store.Invalidate(name, "token 已失效(上游 401),自动重登也失败: "+err.Error())
-			store.Save() // 不存的话,重启后死 token 又从文件里读回来、又被当成可用
-			fail(w, 401, "token 失效且自动重登失败: "+err.Error())
-			return
+
+		// reCAPTCHA 两级自愈:第 1 次在常驻页强制换新;若仍被拒则第 2 次重建干净页面再试一次
+		if isRecaptchaRejection(resp) {
+			logf("reCAPTCHA token 被上游拒绝,常驻页强制换新重试(第 1 次)")
+			resp, err = postTask(ctx, cred, in, true, false)
+			if err != nil {
+				fail(w, 502, "重新获取人机验证失败: "+err.Error())
+				return
+			}
+			if isRecaptchaRejection(resp) {
+				logf("reCAPTCHA token 二次被拒,重建干净收割页再试(第 2 次)")
+				resp, err = postTask(ctx, cred, in, true, true)
+				if err != nil {
+					fail(w, 502, "重建人机验证页失败: "+err.Error())
+					return
+				}
+			}
 		}
-		resp, err = postTask(ctx, cred, in)
+
+		if resp.StatusCode == 401 && cred.Account != nil {
+			resp.Body.Close()
+			name := cred.Account.Name
+			logf("账号 %s 的 token 已失效,尝试自动重登", name)
+			if newTok, lerr := store.Login(name, false); lerr == nil {
+				cred.Token = newTok
+				resp, err = postTask(ctx, cred, in, false, false)
+				if err != nil {
+					fail(w, 502, "上游请求失败: "+err.Error())
+					return
+				}
+			} else {
+				store.Invalidate(name, "token 已失效(上游 401),自动重登也失败: "+lerr.Error())
+				store.Save()
+				if attempt+1 < maxAcctAttempts {
+					logf("账号 %s 不可用,自动故障转移至下一账号", name)
+					continue
+				}
+				fail(w, 401, "token 失效且自动重登失败: "+lerr.Error())
+				return
+			}
+		}
+
+		if cred.Account != nil && (resp.StatusCode == 429 || resp.StatusCode >= 500) {
+			store.Cooldown(cred.Account.Name, accountCooldown())
+			logf("账号 %s 上游返回 %d,冷却 %s", cred.Account.Name, resp.StatusCode, accountCooldown())
+			if attempt+1 < maxAcctAttempts {
+				resp.Body.Close()
+				continue
+			}
+		}
+
+		if cred.Account != nil && resp.StatusCode == 402 {
+			bal, _ := packageBalance(cred)
+			store.SetCreditOut(cred.Account.Name, bal)
+			logf("账号 %s 额度用完(还剩 %.0f),轮询跳过", cred.Account.Name, bal)
+			if attempt+1 < maxAcctAttempts {
+				resp.Body.Close()
+				continue
+			}
+		}
+		break
 	}
-	if err != nil {
-		fail(w, 502, "上游请求失败: "+err.Error())
-		return
-	}
-	if cred.Account != nil && (resp.StatusCode == 429 || resp.StatusCode >= 500) {
-		store.Cooldown(cred.Account.Name, accountCooldown())
-		logf("账号 %s 上游返回 %d,冷却 %s 后再轮到它", cred.Account.Name, resp.StatusCode, accountCooldown())
-	}
-	if cred.Account != nil && resp.StatusCode == 402 { // 额度用完:轮询先跳过它,余额涨回来(下个月发额度或充了值)自动放回,见 RefreshLoop
-		bal, _ := packageBalance(cred)
-		store.SetCreditOut(cred.Account.Name, bal)
-		logf("账号 %s 额度用完(还剩 %.0f),轮询先跳过它,余额涨回来自动放回", cred.Account.Name, bal)
-	}
+
 	if id := resp.Header.Get("task-id"); id != "" {
 		w.Header().Set("X-Task-Id", id)
 	}
@@ -648,7 +735,7 @@ var backendAlias = map[string]string{"tts-1": "drama-3", "tts-1-hd": "drama-3", 
 // handleOpenAIModels 语音模型 + 账号能用的文生图模型(fish- 前缀,见 imageModels),new-api「获取模型」一键填。
 func handleOpenAIModels(w http.ResponseWriter, r *http.Request) {
 	var data []map[string]any
-	for _, id := range append([]string{"drama-3", "s2.1-pro", "s2-pro", "s1", "tts-1", "tts-1-hd"}, imageModels(r)...) {
+	for _, id := range append([]string{"s3-pro", "drama-3", "s2.1-pro", "s2-pro", "s3-pro-free", "s1", "tts-1", "tts-1-hd"}, imageModels(r)...) {
 		data = append(data, map[string]any{"id": id, "object": "model", "owned_by": "fish-audio"})
 	}
 	writeJSON(w, 200, map[string]any{"object": "list", "data": data})
@@ -710,9 +797,51 @@ func handleOpenAISpeech(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "暂不支持参考音频克隆(references):fish2api 走网页额度,网页这条路还没接参考音频")
 		return
 	}
+	rawModel := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(in.Model), "fish-audio/"), "fish-")
+	// 若显式指定了 s3-pro-free 且已配置 FISH_API_KEY,直接走官方 /v1/tts 免费零积分极速通道(免 reCAPTCHA,冷启动 <0.5s)!
+	if rawModel == "s3-pro-free" {
+		if apiHdrs := apiKeyHeaders(r); apiHdrs != nil {
+			fmtOut := cmp.Or(in.ResponseFormat, "mp3")
+			if strings.HasPrefix(r.URL.Path, "/compat/") && in.ResponseFormat == "" {
+				fmtOut = "pcm"
+			}
+			var refID string
+			if in.Voice != "" && in.Voice != "default" {
+				firstV := strings.TrimSpace(strings.Split(in.Voice, ",")[0])
+				id, err := resolveVoice(r.Context(), firstV)
+				if err != nil {
+					fail(w, 400, err.Error())
+					return
+				}
+				refID = id
+			}
+			up := map[string]any{"text": in.Input, "format": fmtOut, "normalize": true}
+			if refID != "" {
+				up["reference_id"] = refID
+			}
+			if in.Speed > 0 {
+				up["prosody"] = map[string]any{"speed": in.Speed}
+			}
+			payload, _ := json.Marshal(up)
+			apiHdrs["Content-Type"] = "application/json"
+			apiHdrs["model"] = "s3-pro-free"
+			ctx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
+			defer cancel()
+			resp, err := upRequest(ctx, "POST", "/v1/tts", apiHdrs, payload)
+			if err == nil && resp.StatusCode == http.StatusOK {
+				recOf(r).Account = "api:s3-pro-free"
+				streamBack(w, resp, mimeOf(fmtOut))
+				return
+			}
+			if resp != nil {
+				resp.Body.Close()
+			}
+		}
+	}
+
 	req := webDefaults()
 	req.Text = in.Input
-	if backend := strings.TrimSuffix(strings.TrimPrefix(strings.TrimPrefix(in.Model, "fish-audio/"), "fish-"), "-free"); backend != "" {
+	if backend := strings.TrimSuffix(rawModel, "-free"); backend != "" {
 		req.Backend = cmp.Or(backendAlias[backend], backend)
 	}
 	if strings.HasPrefix(r.URL.Path, "/compat/") {
@@ -1016,6 +1145,7 @@ func main() {
 	adminRoutes(mux)
 
 	go store.RefreshLoop() // 始终后台验证 token 有效性、踢掉死 token;有浏览器的机器还会自动重登(见 RefreshLoop)
+	warmupUpstreamConn()   // 预建到 api.fish.audio 的 IPv4 HTTP/2 TLS 长连接
 	Warmup()               // 预热收割浏览器并取一个 token,让首个合成请求免付冷启动(见 recaptcha.go)
 	if !hasBrowser {
 		logf("本机没有 Chrome/Edge:登录功能关闭,只接收推送/粘贴的 token(服务器模式);token 仍会定期向上游验证")

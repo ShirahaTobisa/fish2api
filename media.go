@@ -298,7 +298,8 @@ func fetchMediaFile(ctx context.Context, r *http.Request, rawURL string) (*http.
 		return nil, 502, err
 	}
 	dl.Header.Set("Authorization", "Bearer "+cred.Token)
-	resp, err := http.DefaultClient.Do(dl)
+	dl.Header.Set("User-Agent", currentBrowserUA())
+	resp, err := upClient.Do(dl)
 	if err != nil {
 		return nil, 502, fmt.Errorf("下载失败: %w", err)
 	}
